@@ -1,0 +1,174 @@
+#!/bin/zsh
+# ── Set, change or remove the Ghostty theme of the current directory ─────────
+# Edits the entry for $PWD in ~/.ghostty/dir-themes.conf, then repaints the
+# live pane so the change is visible immediately. Comments and blank lines in
+# the conf are kept; the "key = value" column is re-aligned after the edit.
+#
+#   ghostty-cwd-theme Kanagawa Wave    set or change the theme for $PWD
+#   ghostty-cwd-theme --remove         drop the entry; $PWD falls back to the
+#                                      nearest parent entry, or `default`
+#   ghostty-cwd-theme                  show what $PWD resolves to today
+#
+# Theme names come from `ghostty +list-themes`, or a file in ~/.ghostty/themes/.
+# Names are matched exactly and validated before anything is written, so only
+# a real theme name can end up in the conf. Sibling of claude-theme.zsh, which
+# picks up the edit on the next cd; both share theme-lib.zsh.
+
+emulate -L zsh
+setopt extendedglob
+
+me=${${(%):-%x}:t}
+lib=${${(%):-%x}:A:h}/theme-lib.zsh
+if [[ ! -r $lib ]]; then
+  print -u2 "$me: theme-lib.zsh not found beside $(print -r -- ${${(%):-%x}:A})"
+  exit 1
+fi
+source $lib
+conf=$_GHOSTTY_THEME_DIR/dir-themes.conf
+
+usage() {
+  print -r -- "usage: $me <theme name>   set or change the theme for \$PWD"
+  print -r -- "       $me --remove       remove \$PWD's own entry"
+  print -r -- "       $me                show the theme \$PWD resolves to"
+  print -r -- ""
+  print -r -- "theme names: ghostty +list-themes, or a file in ~/.ghostty/themes/"
+}
+
+norm() {                         # conf key or path -> absolute, ~ expanded
+  local p=${1/#\~/$HOME}
+  print -r -- ${p:A}
+}
+
+theme_names() {
+  local -a names=( $_GHOSTTY_THEME_DIR/themes/*(N:t) $_GHOSTTY_APP_THEMES/*(N:t) )
+  print -rl -- ${(iu)names}
+}
+
+suggest() {                      # <bad name> -> a few themes that contain it
+  local -a all=( ${(f)"$(theme_names)"} )
+  local -a hits=( ${(M)all:#*(#i)${1}*} )    # $1 stays literal, not a pattern
+  (( $#hits )) || return 1
+  print -u2 -- "$me: did you mean one of:"
+  print -u2 -rl -- ${hits[1,6]/#/  }
+}
+
+# ── arguments ───────────────────────────────────────────────────────────────
+# Theme names have spaces, so all operands are joined rather than requiring
+# quotes: `ghostty-cwd-theme Kanagawa Wave` is the same as quoting it.
+remove=0
+case $1 in
+  -h|--help)   usage; exit 0 ;;
+  --remove|-r) remove=1; shift
+               (( $# )) && { print -u2 "$me: --remove takes no theme name"; exit 2 } ;;
+  -*)          print -u2 "$me: unknown option $1"; usage >&2; exit 2 ;;
+esac
+theme="${(j: :)@}"
+
+key_display=$PWD
+[[ $PWD == $HOME || $PWD == $HOME/* ]] && key_display="~${PWD#$HOME}"
+cwd=$(norm $PWD)
+
+# ── status only ─────────────────────────────────────────────────────────────
+if (( ! remove )) && [[ -z $theme ]]; then
+  dir_theme=$(_ghostty_theme_for_dir $PWD)
+  claude_theme=$(_ghostty_theme_for_claude $PWD)
+  print -r -- "directory  $key_display"
+  print -r -- "theme      ${dir_theme:-(none — Ghostty's own colours)}"
+  [[ $claude_theme != $dir_theme ]] && print -r -- "in claude  $claude_theme"
+  exit 0
+fi
+
+# ── validate before touching the conf ───────────────────────────────────────
+if (( ! remove )) && ! _ghostty_theme_file $theme >/dev/null; then
+  print -u2 "$me: no theme named '$theme' in ~/.ghostty/themes/ or Ghostty's own"
+  suggest $theme
+  exit 1
+fi
+
+# ── rewrite the conf ────────────────────────────────────────────────────────
+typeset -a lines
+if [[ -r $conf ]]; then
+  # Read line by line rather than splitting a command substitution: blank
+  # lines in the conf survive, and there is no subshell.
+  local l
+  while IFS= read -r l; do lines+=( "$l" ); done < $conf
+  [[ -n $l ]] && lines+=( "$l" )          # last line, if it had no newline
+fi
+
+integer i idx=0 last=0
+local line key
+for (( i = 1; i <= $#lines; i++ )); do
+  line=$lines[i]
+  [[ $line == [[:space:]]#(\#*|) ]] && continue
+  key=${${${line%%=*}##[[:space:]]##}%%[[:space:]]##}
+  last=$i                                    # end of the entry block so far
+  [[ $key == default ]] && continue
+  [[ $(norm $key) == $cwd ]] && idx=$i
+done
+
+if (( remove )); then
+  if (( ! idx )); then
+    print -r -- "$key_display has no entry of its own; nothing to remove"
+  else
+    lines[idx]=()
+  fi
+elif (( idx )); then
+  lines[idx]="$key_display = $theme"
+elif (( last )); then
+  lines[last]=( "$lines[last]" "$key_display = $theme" )   # after the last entry
+else
+  lines+=( "$key_display = $theme" )
+fi
+
+# Re-align the whole entry block, so a long new path doesn't leave the file
+# looking hand-edited. One very long path shouldn't push every other line
+# across the screen either, so the column is capped and anything wider than
+# the cap simply takes a single space.
+integer width=0 cap=34
+for line in $lines; do
+  [[ $line == [[:space:]]#(\#*|) ]] && continue
+  key=${${${line%%=*}##[[:space:]]##}%%[[:space:]]##}
+  (( $#key > width && $#key <= cap )) && width=$#key
+done
+local val
+for (( i = 1; i <= $#lines; i++ )); do
+  line=$lines[i]
+  [[ $line == [[:space:]]#(\#*|) ]] && continue
+  key=${${${line%%=*}##[[:space:]]##}%%[[:space:]]##}
+  val=${${${line#*=}##[[:space:]]##}%%[[:space:]]##}
+  if (( $#key < width )); then
+    lines[i]="${(r:width:)key} = $val"      # never (r:) a key wider than the
+  else                                      # column: it would be truncated
+    lines[i]="$key = $val"
+  fi
+done
+
+tmp=$conf.$$.tmp
+if ! print -rl -- "${lines[@]}" > $tmp; then
+  print -u2 "$me: could not write $tmp"
+  rm -f $tmp
+  exit 1
+fi
+mv $tmp $conf || { print -u2 "$me: could not replace $conf"; rm -f $tmp; exit 1 }
+
+# ── repaint the pane ────────────────────────────────────────────────────────
+# What this pane *should* be showing now: a Claude session's own theme if the
+# command was run from inside one (a Bash tool call), otherwise the directory's.
+now=$(_ghostty_theme_for_dir $PWD)
+[[ -n $CLAUDE_GHOSTTY_THEMED ]] && now=$(_ghostty_theme_for_claude $PWD)
+
+if (( remove )); then
+  print -r -- "$key_display → ${now:-Ghostty's own colours} (inherited)"
+else
+  print -r -- "$key_display → $now"
+fi
+
+if [[ $TERM_PROGRAM != ghostty ]] || ! { : > /dev/tty } 2>/dev/null; then
+  print -r -- "no Ghostty pane to repaint; the theme applies on the next cd"
+  exit 0
+fi
+if [[ -n $now ]]; then
+  _ghostty_theme_apply $now
+else
+  _ghostty_theme_reset
+fi
