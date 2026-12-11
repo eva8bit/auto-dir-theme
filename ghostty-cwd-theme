@@ -8,6 +8,13 @@
 #   ghostty-cwd-theme --remove         drop the entry; $PWD falls back to the
 #                                      nearest parent entry, or `default`
 #   ghostty-cwd-theme                  show what $PWD resolves to today
+#   ghostty-cwd-theme --list           pick a theme for $PWD: the pane previews
+#                                      each one, Enter sets it, Esc cancels
+#   ghostty-cwd-theme --list --plain   `ghostty +list-themes` with any flags;
+#                                      also used when output isn't a terminal
+#
+# The picker uses fzf when it's installed (brew install fzf). Without it, a
+# plain numbered menu does the same job: search, preview, confirm.
 #
 # Theme names come from `ghostty +list-themes`, or a file in ~/.ghostty/themes/.
 # Names are matched exactly and validated before anything is written, so only
@@ -30,6 +37,8 @@ usage() {
   print -r -- "usage: $me <theme name>   set or change the theme for \$PWD"
   print -r -- "       $me --remove       remove \$PWD's own entry"
   print -r -- "       $me                show the theme \$PWD resolves to"
+  print -r -- "       $me --list         pick a theme for \$PWD, with a live preview"
+  print -r -- "       $me --list <flags> ghostty +list-themes <flags>, e.g. --plain"
   print -r -- ""
   print -r -- "theme names: ghostty +list-themes, or a file in ~/.ghostty/themes/"
 }
@@ -52,12 +61,89 @@ suggest() {                      # <bad name> -> a few themes that contain it
   print -u2 -rl -- ${hits[1,6]/#/  }
 }
 
+pane_theme() {                   # what this pane should show for $PWD now:
+  if [[ -n $CLAUDE_GHOSTTY_THEMED ]]; then     # a Claude session's own theme
+    _ghostty_theme_for_claude $PWD             # if run from inside one (a
+  else                                         # Bash tool call), otherwise
+    _ghostty_theme_for_dir $PWD                # the directory's
+  fi
+}
+
+can_paint() {
+  [[ $TERM_PROGRAM == ghostty ]] && { : > /dev/tty } 2>/dev/null
+}
+
+paint() {                        # <theme name, or empty for Ghostty's own>
+  if [[ -n $1 ]]; then
+    _ghostty_theme_apply $1
+  else
+    _ghostty_theme_reset
+  fi
+}
+
+# ── interactive picker (--list) ─────────────────────────────────────────────
+# Both pickers leave the chosen name in $theme, or empty if cancelled, and
+# put the pane back the way it was on any way out that isn't a choice.
+
+pick_fzf() {
+  local -a preview=()
+  if can_paint; then
+    # Each focus change repaints the pane, fzf included. The child shell
+    # re-sources the library rather than calling this script, which would
+    # parse arguments and touch nothing else, but costs a second zsh startup.
+    export _GHOSTTY_THEME_LIB=$lib
+    preview=( --bind "focus:execute-silent(zsh -fc 'source \$_GHOSTTY_THEME_LIB; _ghostty_theme_apply \"\$1\"' _ {})" )
+  fi
+  theme=$(theme_names | fzf --height=50% --layout=reverse --border \
+    --prompt='theme> ' \
+    --header="$key_display — now ${before:-Ghostty's own}  ·  enter: set  ·  esc: cancel" \
+    $preview)
+}
+
+pick_menu() {
+  local query= reply ok
+  integer i
+  local -a all=( ${(f)"$(theme_names)"} ) hits numbered
+  print -r -- "fzf isn't installed (brew install fzf), so here's a simple menu."
+  print -r -- "theme for $key_display — now ${before:-Ghostty's own}"
+  while true; do
+    read -r "query?search (empty lists all, ctrl-d quits): " || { print; return 0 }
+    hits=( ${(M)all:#*(#i)${query}*} )        # query stays literal
+    if (( ! $#hits )); then
+      print -r -- "no theme matches '$query'"
+      continue
+    fi
+    numbered=()
+    for (( i = 1; i <= $#hits; i++ )); do numbered+=( "$i) $hits[i]" ); done
+    print -rc -- $numbered
+    read -r "reply?number (empty searches again): " || { print; return 0 }
+    [[ $reply == <1-> && $reply -le $#hits ]] || continue
+    can_paint && _ghostty_theme_apply $hits[reply]
+    read -r "ok?use $hits[reply] for $key_display? [Y/n] " || { print; return 0 }
+    if [[ $ok != [nN]* ]]; then
+      theme=$hits[reply]
+      return 0
+    fi
+    can_paint && paint $before
+  done
+}
+
 # ── arguments ───────────────────────────────────────────────────────────────
 # Theme names have spaces, so all operands are joined rather than requiring
 # quotes: `ghostty-cwd-theme Kanagawa Wave` is the same as quoting it.
-remove=0
+remove=0 list=0
 case $1 in
   -h|--help)   usage; exit 0 ;;
+  --list|-l)   shift
+               list=1
+               if (( $# )) || [[ ! -t 0 || ! -t 1 ]]; then
+                 # Flags, or no terminal to pick in: hand over to Ghostty. It
+                 # may not be on PATH (the app doesn't put it there), so fall
+                 # back to the binary in the bundle the themes come from.
+                 ghostty=${commands[ghostty]:-${_GHOSTTY_APP_THEMES:h:h:h}/MacOS/ghostty}
+                 [[ -x $ghostty ]] || { print -u2 "$me: ghostty binary not found"; exit 1 }
+                 exec $ghostty +list-themes "$@"
+               fi ;;
   --remove|-r) remove=1; shift
                (( $# )) && { print -u2 "$me: --remove takes no theme name"; exit 2 } ;;
   -*)          print -u2 "$me: unknown option $1"; usage >&2; exit 2 ;;
@@ -67,6 +153,22 @@ theme="${(j: :)@}"
 key_display=$PWD
 [[ $PWD == $HOME || $PWD == $HOME/* ]] && key_display="~${PWD#$HOME}"
 cwd=$(norm $PWD)
+
+if (( list )); then
+  before=$(pane_theme)
+  trap 'can_paint && paint $before; exit 130' INT
+  if (( $+commands[fzf] )); then
+    pick_fzf
+  else
+    pick_menu
+  fi
+  trap - INT
+  if [[ -z $theme ]]; then
+    can_paint && paint $before
+    print -r -- "$key_display unchanged"
+    exit 0
+  fi
+fi
 
 # ── status only ─────────────────────────────────────────────────────────────
 if (( ! remove )) && [[ -z $theme ]]; then
@@ -152,10 +254,7 @@ fi
 mv $tmp $conf || { print -u2 "$me: could not replace $conf"; rm -f $tmp; exit 1 }
 
 # ── repaint the pane ────────────────────────────────────────────────────────
-# What this pane *should* be showing now: a Claude session's own theme if the
-# command was run from inside one (a Bash tool call), otherwise the directory's.
-now=$(_ghostty_theme_for_dir $PWD)
-[[ -n $CLAUDE_GHOSTTY_THEMED ]] && now=$(_ghostty_theme_for_claude $PWD)
+now=$(pane_theme)
 
 if (( remove )); then
   print -r -- "$key_display → ${now:-Ghostty's own colours} (inherited)"
@@ -163,12 +262,8 @@ else
   print -r -- "$key_display → $now"
 fi
 
-if [[ $TERM_PROGRAM != ghostty ]] || ! { : > /dev/tty } 2>/dev/null; then
+if ! can_paint; then
   print -r -- "no Ghostty pane to repaint; the theme applies on the next cd"
   exit 0
 fi
-if [[ -n $now ]]; then
-  _ghostty_theme_apply $now
-else
-  _ghostty_theme_reset
-fi
+paint $now
