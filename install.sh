@@ -7,7 +7,7 @@
 # the two .conf mappings are created from *.example.conf only when missing,
 # so your own entries survive an upgrade. Then ghostty-cwd-theme is linked
 # into ~/.local/bin and ~/.zshrc gets one line sourcing claude-theme.zsh,
-# unless it already has it.
+# plus one putting ~/.local/bin on PATH if it isn't, unless it already has them.
 
 set -eu
 
@@ -55,9 +55,22 @@ else
   echo "added to $zshrc: $line"
 fi
 
+# The zsh wrapper calls `command ghostty-cwd-theme`, so without $bin on PATH
+# the command fails with "command not found". The guard keeps re-sourcing
+# from stacking duplicate entries.
+binrel=${bin#"$HOME"}
+[ "$binrel" != "$bin" ] && binshown="~$binrel" || binshown=$bin
+pathline="[[ :\$PATH: == *:$bin:* ]] || path=($binshown \$path)"
 case ":$PATH:" in
   *":$bin:"*) ;;
-  *) echo "warning: $bin is not on PATH; ghostty-cwd-theme won't be found until it is" ;;
+  *)
+    if grep -qF -e "$pathline" "$zshrc"; then
+      echo "$zshrc already puts $bin on PATH"
+    else
+      printf '%s\n' "$pathline" >> "$zshrc"
+      echo "added to $zshrc: $pathline"
+    fi
+    ;;
 esac
 
 [ -d /Applications/Ghostty.app ] ||
